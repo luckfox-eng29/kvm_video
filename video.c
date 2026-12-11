@@ -256,6 +256,98 @@ static void populate_venc_attr(VENC_CHN_ATTR_S *stAttr, RK_CODEC_ID_E enType, RK
     stAttr->stVencAttr.enMirror = MIRROR_NONE;
 }
 
+static bool is_hd_video(RK_U32 height)
+{
+    return height > 576;
+}
+
+// The capture pipeline delivers limited-range YUV (black=16, white=235) but
+// the encoder does not say so: without VUI signalling, browser WebRTC
+// decoders fall back to a full-range guess and render black as dark gray.
+// Annotate the bitstream the way upstream JetKVM does (PR #1460).
+static void set_v4l2_yuv_colorimetry(struct v4l2_pix_format_mplane *pix, RK_U32 height)
+{
+    if (is_hd_video(height))
+    {
+        pix->colorspace = V4L2_COLORSPACE_REC709;
+        pix->ycbcr_enc = V4L2_YCBCR_ENC_709;
+    }
+    else
+    {
+        pix->colorspace = V4L2_COLORSPACE_SMPTE170M;
+        pix->ycbcr_enc = V4L2_YCBCR_ENC_601;
+    }
+
+    pix->quantization = V4L2_QUANTIZATION_LIM_RANGE;
+    pix->xfer_func = V4L2_XFER_FUNC_709;
+}
+
+static void configure_vui_video_signal(VENC_VUI_VIDEO_SIGNAL_S *video_signal, RK_U32 height)
+{
+    memset(video_signal, 0, sizeof(VENC_VUI_VIDEO_SIGNAL_S));
+    video_signal->video_signal_type_present_flag = 1;
+    video_signal->video_format = 5; // unspecified
+    video_signal->video_full_range_flag = 0; // YUV video levels: black=16, white=235
+    video_signal->colour_description_present_flag = 1;
+
+    if (is_hd_video(height))
+    {
+        video_signal->colour_primaries = 1; // BT.709
+        video_signal->transfer_characteristics = 1; // BT.709
+        video_signal->matrix_coefficients = 1; // BT.709
+    }
+    else
+    {
+        video_signal->colour_primaries = 6; // SMPTE 170M
+        video_signal->transfer_characteristics = 6; // SMPTE 170M
+        video_signal->matrix_coefficients = 6; // SMPTE 170M
+    }
+}
+
+static void venc_configure_limited_range_vui(RK_CODEC_ID_E enType, RK_U32 height)
+{
+    int32_t ret;
+
+    if (enType == RK_VIDEO_ID_HEVC)
+    {
+        VENC_H265_VUI_S stH265Vui;
+        memset(&stH265Vui, 0, sizeof(VENC_H265_VUI_S));
+        ret = RK_MPI_VENC_GetH265Vui(VENC_CHANNEL, &stH265Vui);
+        if (ret != RK_SUCCESS)
+        {
+            RK_LOGE("RK_MPI_VENC_GetH265Vui failed: %#x", ret);
+            return;
+        }
+        configure_vui_video_signal(&stH265Vui.stVuiVideoSignal, height);
+        ret = RK_MPI_VENC_SetH265Vui(VENC_CHANNEL, &stH265Vui);
+        if (ret != RK_SUCCESS)
+        {
+            RK_LOGE("RK_MPI_VENC_SetH265Vui failed: %#x", ret);
+            return;
+        }
+    }
+    else
+    {
+        VENC_H264_VUI_S stH264Vui;
+        memset(&stH264Vui, 0, sizeof(VENC_H264_VUI_S));
+        ret = RK_MPI_VENC_GetH264Vui(VENC_CHANNEL, &stH264Vui);
+        if (ret != RK_SUCCESS)
+        {
+            RK_LOGE("RK_MPI_VENC_GetH264Vui failed: %#x", ret);
+            return;
+        }
+        configure_vui_video_signal(&stH264Vui.stVuiVideoSignal, height);
+        ret = RK_MPI_VENC_SetH264Vui(VENC_CHANNEL, &stH264Vui);
+        if (ret != RK_SUCCESS)
+        {
+            RK_LOGE("RK_MPI_VENC_SetH264Vui failed: %#x", ret);
+            return;
+        }
+    }
+
+    printf("configured VENC VUI as limited-range %s\n", is_hd_video(height) ? "BT.709" : "BT.601");
+}
+
 pthread_t *venc_read_thread = NULL;
 volatile bool venc_running = false;
 static int32_t venc_start(RK_CODEC_ID_E enType, int32_t bitrate, int32_t max_bitrate, int32_t width, int32_t height, const VideoRcConfig *rc)
@@ -273,6 +365,7 @@ static int32_t venc_start(RK_CODEC_ID_E enType, int32_t bitrate, int32_t max_bit
         return ret;
     }
 
+    venc_configure_limited_range_vui(enType, height);
 
     ret = RK_MPI_VENC_GetRcParam(VENC_CHANNEL, &stRcParam);
     if (ret < 0)
@@ -953,6 +1046,7 @@ void *run_video_stream(void *arg)
         fmt.fmt.pix_mp.height = height;
         fmt.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_YUYV;
         fmt.fmt.pix_mp.field = V4L2_FIELD_ANY;
+        set_v4l2_yuv_colorimetry(&fmt.fmt.pix_mp, height);
 
         if (ioctl(video_dev_fd, VIDIOC_S_FMT, &fmt) < 0)
         {
